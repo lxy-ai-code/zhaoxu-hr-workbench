@@ -4,10 +4,11 @@ export const PROMPT_STAGES = [
   {scene:'requirement_analysis',step:'01',label:'需求澄清',view:'requirements',usage:'在招聘需求中分析岗位、编制预算与标准。'},
   {scene:'sourcing_match',step:'02',label:'搜索人选匹配',view:'sourcing',usage:'BOSS 搜索 / 推荐列表，结合个人期望岗位、职业摘要与招聘需求形成匹配参考，人工选择后加入候选人池。'},
   {scene:'conversation_priority',step:'03',label:'沟通与回复排序',view:'conversations',usage:'同步新消息后，结合意向岗位、职业资料与附件安排回复先后。'},
-  {scene:'resume_screen',step:'04',label:'附件简历初筛',view:'candidates',usage:'候选人池档案 → 简历与初筛，逐项核对附件与岗位证据。'},
-  {scene:'interview_prep',step:'05',label:'会前准备',view:'interviews',usage:'面试场次 → 会前，生成关键判断与验证问题。'},
-  {scene:'interview_copilot',step:'06',label:'会中辅助',view:'interviews',usage:'面试场次 → 会中，统一预览与持续辅助；按阶段整合岗位、候选资料与会议记录，重要追问或节奏建议由云咩咩低频私聊发送。'},
-  {scene:'interview_report',step:'07',label:'会后分析',view:'interviews',usage:'面试场次 → 会后，按本次分析模板的维度名称、评分规则与权重形成证据报告；历史报告沿用生成时的设置。'},
+  {scene:'resume_extract',step:'04',label:'简历解析与建档',view:'candidates',usage:'候选人池上传简历建档，或用 BOSS 附件补充已有档案。智能体和模型 API 共用此模板，只提取简历原文。'},
+  {scene:'resume_screen',step:'05',label:'附件简历初筛',view:'candidates',usage:'候选人池档案 → 简历与初筛，逐项核对附件与岗位证据。'},
+  {scene:'interview_prep',step:'06',label:'会前准备',view:'interviews',usage:'面试场次 → 会前，生成关键判断与验证问题。'},
+  {scene:'interview_copilot',step:'07',label:'会中辅助',view:'interviews',usage:'面试场次 → 会中，统一预览与持续辅助；按阶段整合岗位、候选资料与会议记录，重要追问或节奏建议由云咩咩低频私聊发送。'},
+  {scene:'interview_report',step:'08',label:'会后分析',view:'interviews',usage:'面试场次 → 会后，按本次分析模板的维度名称、评分规则与权重形成证据报告；历史报告沿用生成时的设置。'},
 ];
 
 export function createReplyPriorityFeatures(ctx) {

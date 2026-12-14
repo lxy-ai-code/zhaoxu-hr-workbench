@@ -30,6 +30,8 @@ import { createInboxCollector } from './lib/inbox-collector.mjs';
 import { createInboxAutomation, ensureInboxAutomationState } from './lib/inbox-automation.mjs';
 import { analyzeReplyPriority, saveReplyPriority, replyPriorityFingerprint, replyPriorityAnalysisKey, findReusableReplyPriority, reuseReplyPriorityRecord, ensureReplyPriorityCacheKeys } from './lib/reply-priority.mjs';
 import { ensureCandidatePoolState, joinCandidatePool, isCandidateInPool } from './lib/candidate-pool.mjs';
+import { createIntakeService, pendingResume, pendingView } from './lib/candidate-intake.mjs';
+import { linkRequirement, changeReserve } from './lib/candidate-admission.mjs';
 import { analyzeSourcingMatch, saveSourcingMatch, sourcingMatchAnalysisKey } from './lib/sourcing-match.mjs';
 import { createInterviewAutomation, ensureInterviewAutomationState, initializeInterviewAutomation, validateInterviewAutomationInput } from './lib/interview-automation.mjs';
 import { createFeishuInterviewBridge, readExistingInterviewCalendar } from './lib/feishu-interviews.mjs';
@@ -118,6 +120,14 @@ export async function createWorkbench({ store = new Store(), boss = bossAdapter,
   if (migrateLegacyBossProfileSalary(store.read()).changed) await store.mutate(state => migrateLegacyBossProfileSalary(state));
   if (ensureReplyPriorityCacheKeys(store.read())) await store.mutate(state => ensureReplyPriorityCacheKeys(state));
   const busy = new Set();
+  const intake=createIntakeService(store,{secrets,...modelTransport});
+  // Acquisition and optional enrichment have separate outcomes. Never repeat a
+  // BOSS download because a model was unavailable.
+  async function supplementBossFile(resumeId) {
+    if(!resumeId)return;
+    try{return await intake.onBossAttachment(resumeId);}
+    catch{return {status:'skipped',message:'附件已保留，未补充资料。可在档案中检查后重试。'};}
+  }
   const updater = createReleaseUpdater({ appRoot: APP_ROOT, home: ROOT, version, installed: INSTALLED && process.platform === 'win32' });
   const notificationClock=notificationOptions.clock||Date.now;
   const notificationStamp=()=>new Date(notificationClock()).toISOString();
@@ -464,7 +474,11 @@ export async function createWorkbench({ store = new Store(), boss = bossAdapter,
   }
   const inbox = createInboxAutomation({ store, ...inboxOptions, services: {
     syncConversations: importConversations,
-    collectCandidate: id => job('boss-inbox-collect', '归档新沟通人的资料与附件', () => collector.collectCandidate(id)),
+    collectCandidate: id => job('boss-inbox-collect', '归档新沟通人的资料与附件', async () => {
+      const report=await collector.collectCandidate(id);
+      await supplementBossFile(report.resumeId);
+      return report;
+    }),
     analyzeConversationPriority: analyzePriority,
     analysisFingerprint: (state,id) => replyPriorityAnalysisKey(state,id),
     findReusableAnalysis: (id) => store.mutate(state => {
@@ -517,14 +531,15 @@ export async function createWorkbench({ store = new Store(), boss = bossAdapter,
           state.candidates = state.candidates.map(candidate=>({...candidate,candidateProfile:candidateCareerProfile(candidate)}));
           state.documents = state.documents.map(document => documentForDisplay(state, document));
           state.sourcingCandidates = (state.sourcingCandidates||[]).map(row=>{
-            const c=state.candidates.find(c=>c.id===row.candidateId&&c.sourceAccountKey===row.sourceAccountKey&&c.externalId===row.externalId);
+            const c=row.sourceAccountKey&&row.externalId&&state.candidates.find(c=>c.source==='boss'&&c.id===row.candidateId&&c.sourceAccountKey===row.sourceAccountKey&&c.externalId===row.externalId);
             return c?{...row,profile:candidateProfileView(c,row.profile||{})}:row;
           });
           state.conversations = (state.conversations||[]).map(row=>{
-            const c=state.candidates.find(c=>c.id===row.candidateId&&c.sourceAccountKey===row.sourceAccountKey&&c.externalId===row.candidateExternalId);
+            const c=row.sourceAccountKey&&row.candidateExternalId&&state.candidates.find(c=>c.source==='boss'&&c.id===row.candidateId&&c.sourceAccountKey===row.sourceAccountKey&&c.externalId===row.candidateExternalId);
             return c&&row.profile?{...row,profile:candidateProfileView(c,row.profile)}:row;
           });
           state.prompts = state.prompts.map(promptView);
+          state.intakePending=(state.intakePending||[]).map(item=>pendingView(state,item));
           return json(res, 200, { ...state, inboxStatus: inbox.status(), liveCaptureStatus:liveCapture.status(), copilotStatus:copilot.status(), interviewReportStatus:interviewReports.status(), interviewNotificationStatus:interviewNotifications.status(), schema: SCHEMA });
         }
         if (req.method === 'GET' && route === '/api/inbox/status') return json(res, 200, inbox.status());
@@ -540,8 +555,9 @@ export async function createWorkbench({ store = new Store(), boss = bossAdapter,
         if (req.method === 'GET' && match(/^\/api\/resumes\/([^/]+)\/captures\/([0-9]+)$/)) {
           return json(res, 410, { error: 'online_resume_retired', message: '在线简历采集与识图功能已移除，请使用可下载的简历附件。' });
         }
-        if (req.method === 'GET' && match(/^\/api\/resumes\/([^/]+)\/download$/)) {
-          const resume = requireEntity(store.read().resumes, match(/^\/api\/resumes\/([^/]+)\/download$/)[1], '简历');
+        const pendingDownload=match(/^\/api\/candidate-pool\/intake\/([^/]+)\/download$/);
+        if (req.method === 'GET' && (pendingDownload || match(/^\/api\/resumes\/([^/]+)\/download$/))) {
+          const resume = pendingDownload?pendingResume(store.read(),pendingDownload[1]):requireEntity(store.read().resumes, match(/^\/api\/resumes\/([^/]+)\/download$/)[1], '简历');
           if (isRetiredOnlineResume(resume)) return json(res, 410, { error: 'online_resume_retired', message: '历史在线快照已停用；请下载或上传候选人提供的简历附件。' });
           const file = await fs.readFile(resumeDownloadPath(resume));
           res.writeHead(200, { 'Content-Type': resume.mimeType, 'Content-Disposition': `attachment; filename="resume${path.extname(resume.name).replace(/[^a-z.]/gi, '')}"; filename*=UTF-8''${encodeURIComponent(resume.name)}`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); return res.end(file);
@@ -552,7 +568,15 @@ export async function createWorkbench({ store = new Store(), boss = bossAdapter,
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Disposition': `inline; filename="interview-${doc.id}.html"`, 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'", 'X-Content-Type-Options': 'nosniff' }); return res.end(renderDocumentHtml(doc));
         }
         if (!['POST', 'PATCH'].includes(req.method)) return json(res, 404, { error: 'not_found', message: '接口不存在。' });
-        const input = await body(req, route === '/api/resumes/upload' ? 15 * 1024 * 1024 : 1024 * 1024);
+        const input = await body(req, ['/api/resumes/upload','/api/candidate-pool/intake'].includes(route) ? 15 * 1024 * 1024 : 1024 * 1024);
+        if(req.method==='POST'&&route==='/api/candidate-pool/intake')return json(res,200,await intake.begin(input));
+        if(req.method==='POST'&&route==='/api/candidate-pool/intake/resolve')return json(res,200,await intake.resolve(input));
+        if(req.method==='POST'&&route==='/api/candidate-pool/link')return json(res,200,await store.mutate(s=>linkRequirement(s,input)));
+        if(req.method==='POST'&&route==='/api/candidate-pool/reserve')return json(res,200,await store.mutate(s=>changeReserve(s,input)));
+        if(req.method==='PATCH'&&route==='/api/candidate-pool/settings'){
+          if(!['agent','model','off'].includes(input.bossResumeExtraction))throw badRequest('请选择有效的简历解析方式。');
+          return json(res,200,await store.mutate(s=>({bossResumeExtraction:s.settings.bossResumeExtraction=input.bossResumeExtraction})));
+        }
         if (req.method === 'PATCH' && match(/^\/api\/candidates\/([^/]+)\/profile$/)) {
           const id=match(/^\/api\/candidates\/([^/]+)\/profile$/)[1],preview=updateCandidateProfile(store.read(),id,input);
           if(!preview.changed)return json(res,200,preview);
@@ -677,7 +701,7 @@ export async function createWorkbench({ store = new Store(), boss = bossAdapter,
           const settings = store.read().settings.model; const result = await testModelConnection({ settings: { ...settings, maxTokens: 64 }, apiKey: await secrets.getModelKey(settings.baseUrl), ...modelTransport }); return { ...result, ok: true };
         }));
         if (req.method === 'POST' && route === '/api/analyses') return json(res, 201, await job(`analysis-${text(input.scene, 100)}`, '生成招聘分析草稿', async () => {
-          if (input.scene === 'conversation_priority' || input.scene === 'sourcing_match') throw badRequest('请从相应来源人选的分析入口操作，以保留正确的资料、岗位和缓存范围。');
+          if (['resume_extract','conversation_priority','sourcing_match'].includes(input.scene)) throw badRequest('请从相应来源人选的分析入口操作，以保留正确的资料、岗位和缓存范围。');
           const row = await runAnalysis(store.read(), input, { secrets, ...modelTransport }); return store.mutate(state => saveAnalysis(state, row));
         }));
         if (req.method === 'POST' && route === '/api/resumes/upload') {
@@ -695,7 +719,9 @@ export async function createWorkbench({ store = new Store(), boss = bossAdapter,
           if (result.status !== 'ok' || !result.file) throw Object.assign(new Error(result.message || '尚未取得当前账号已获授权的简历；可上传候选人已提供的文件。'), { code: result.status, statusCode: 422 });
           verifyResumeIdentity(result, owner);
           const resume = await archiveDownloadedResume(result, { candidateId: owner.candidate.id, applicationId: owner.application?.id, existing: owner.state.resumes });
-          return saveResume(resume);
+          const saved=await saveResume(resume);
+          const supplement=await supplementBossFile(saved.id);
+          return supplement?{...saved,supplement:{status:supplement.status,message:supplement.message}}:saved;
         }));
         if (req.method === 'POST' && match(/^\/api\/interviews\/([^/]+)\/meeting-import$/)) {
           const id = match(/^\/api\/interviews\/([^/]+)\/meeting-import$/)[1]; requireEntity(store.read().interviews, id, '面试');
